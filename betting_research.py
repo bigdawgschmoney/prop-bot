@@ -1,6 +1,6 @@
 """
 Prop Research Bot: NFL + NBA  (live odds + live injuries)
-Run:  pip install streamlit pandas requests nba_api nflreadpy anthropic
+Run:  pip install streamlit pandas requests nba_api nflreadpy anthropic pyarrow
       export ODDS_API_KEY=your_key        # https://the-odds-api.com
       export ANTHROPIC_API_KEY=your_key   # optional, for the AI breakdown
       streamlit run betting_research.py
@@ -53,7 +53,15 @@ NFL_NAMES = {
     "TEN": "Tennessee Titans", "WAS": "Washington Commanders",
 }
 
-ODDS_KEY = st.sidebar.text_input("The Odds API key", value=os.getenv("ODDS_API_KEY", ""), type="password")
+def get_secret(name):
+    """Read a key from Streamlit Secrets if present, otherwise from environment variables."""
+    try:
+        return st.secrets[name]
+    except Exception:
+        return os.getenv(name, "")
+
+
+ODDS_KEY = st.sidebar.text_input("The Odds API key", value=get_secret("ODDS_API_KEY"), type="password")
 st.sidebar.caption("Odds refresh every 60s. Each lookup uses several API credits (one per market).")
 if st.sidebar.button("Refresh odds & injuries now"):
     st.cache_data.clear()
@@ -88,9 +96,15 @@ def odds_get(path, params, key):
     return r.json(), r.headers.get("x-requests-remaining")
 
 
+def team_key(name):
+    """Match teams by nickname so 'LA Clippers' == 'Los Angeles Clippers'."""
+    return name.lower().split()[-1]
+
+
 def find_event(sport, team_a, team_b, key):
     events, _ = odds_get(f"/sports/{SPORT_KEY[sport]}/events", {}, key)
-    cands = [e for e in events if {e["home_team"], e["away_team"]} == {team_a, team_b}]
+    want = {team_key(team_a), team_key(team_b)}
+    cands = [e for e in events if {team_key(e["home_team"]), team_key(e["away_team"])} == want]
     return sorted(cands, key=lambda e: e["commence_time"])[0] if cands else None
 
 
@@ -117,7 +131,8 @@ def game_lines(sport, event, key):
 
 
 def norm(s):
-    return re.sub(r"[^a-z ]", "", s.lower().replace(".", "")).replace(" jr", "").replace(" sr", "").replace(" iii", "").replace(" ii", "").strip()
+    s = re.sub(r"[^a-z ]", "", s.lower().replace(".", "")).strip()
+    return re.sub(r"\s(jr|sr|ii|iii|iv)$", "", s)
 
 
 def fetch_props(sport, event_id, player, key):
@@ -170,7 +185,7 @@ def fetch_injuries(sport):
     r.raise_for_status()
     out = {}
     for t in r.json().get("injuries", []):
-        out[t["displayName"]] = [{
+        out[team_key(t["displayName"])] = [{
             "Player": i.get("athlete", {}).get("displayName", "?"),
             "Status": i.get("status", ""),
             "Detail": i.get("shortComment") or i.get("longComment") or "",
@@ -185,11 +200,9 @@ def injury_panel(sport, player, my_full, opp_full):
     except Exception as e:
         st.warning(f"Couldn't load injury report: {e}")
         return None
-    for team_name in (my_full, opp_full):
-        lst = inj.get(team_name, [])
-        for i in lst:
-            if team_name == my_full and norm(i["Player"]) == norm(player):
-                own = i
+    for i in inj.get(team_key(my_full), []):
+        if norm(i["Player"]) == norm(player):
+            own = i
     if own:
         msg = f"{player}: **{own['Status']}**. {own['Detail']}"
         (st.error if own["Status"].lower() in ("out", "doubtful") else st.warning)(msg)
@@ -199,9 +212,9 @@ def injury_panel(sport, player, my_full, opp_full):
     for col, name in ((c1, my_full), (c2, opp_full)):
         with col:
             st.markdown(f"**{name}: injuries**")
-            lst = inj.get(name, [])
+            lst = inj.get(team_key(name), [])
             if lst:
-                st.dataframe(pd.DataFrame(lst), hide_index=True, use_container_width=True)
+                st.dataframe(pd.DataFrame(lst), hide_index=True)
             else:
                 st.caption("No players listed.")
     return own
@@ -245,6 +258,23 @@ def attach_odds(legs, pdf, sport):
     return legs
 
 
+COMPOSITE = {"PRA": {"PTS", "REB", "AST"}, "rush_rec_yards": {"rushing_yards", "receiving_yards"}}
+
+
+def overlaps(a, b):
+    return any((a == c and b in parts) or (b == c and a in parts) for c, parts in COMPOSITE.items())
+
+
+def pick_legs(pool, n=3):
+    chosen = []
+    for idx, r in pool[pool["Score"] >= 0.60].iterrows():
+        if not any(overlaps(r["Stat"], pool.loc[j, "Stat"]) for j in chosen):
+            chosen.append(idx)
+        if len(chosen) == n:
+            break
+    return pool.loc[chosen]
+
+
 def best_leg_and_parlay(legs, own_status):
     if own_status and own_status["Status"].lower() in ("out", "doubtful"):
         st.error("Player is listed Out/Doubtful, so no parlay is suggested.")
@@ -259,7 +289,7 @@ def best_leg_and_parlay(legs, own_status):
     else:
         st.success(f"**{best['Stat']} {best['Side']} {best['Line']}**: hit {best['L10 Hit']} last 10. "
                    "No live price found for this player. Add an Odds API key or check the book.")
-    good = pool[pool["Score"] >= 0.60].head(3)
+    good = pick_legs(pool)
     st.markdown("### Suggested parlay")
     if len(good) < 2:
         st.info("No strong multi-leg parlay tonight. The best single leg above may be the better play.")
@@ -275,7 +305,7 @@ def best_leg_and_parlay(legs, own_status):
 
 
 def ai_summary(payload):
-    key = os.getenv("ANTHROPIC_API_KEY")
+    key = get_secret("ANTHROPIC_API_KEY")
     if not key:
         st.warning("Set ANTHROPIC_API_KEY to enable the AI breakdown.")
         return
@@ -307,13 +337,13 @@ def live_panel(sport, player, my_full, opp_full):
         gl = game_lines(sport, ev, ODDS_KEY)
         if len(gl):
             st.markdown("**Game lines**")
-            st.dataframe(gl, hide_index=True, use_container_width=True)
+            st.dataframe(gl, hide_index=True)
         pdf, rem = fetch_props(sport, ev["id"], player, ODDS_KEY)
         if pdf.empty:
             st.info("No player props posted for this player yet (books usually post them on game day).")
         else:
             with st.expander(f"All live props for {player} (every market the books offer)", expanded=False):
-                st.dataframe(all_props_table(pdf), hide_index=True, use_container_width=True)
+                st.dataframe(all_props_table(pdf), hide_index=True)
         if rem is not None:
             st.caption(f"Odds API credits remaining: {rem}")
     except Exception as e:
@@ -335,9 +365,9 @@ def lines_from_book(pdf, props, sport, log):
 def nba_defense():
     from nba_api.stats.endpoints import leaguedashteamstats as l
     opp = l.LeagueDashTeamStats(season=NBA_SEASON, measure_type_detailed_defense="Opponent",
-                                per_mode_detailed="PerGame").get_data_frames()[0]
+                                per_mode_detailed="PerGame", timeout=30).get_data_frames()[0]
     adv = l.LeagueDashTeamStats(season=NBA_SEASON, measure_type_detailed_defense="Advanced",
-                                per_mode_detailed="PerGame").get_data_frames()[0]
+                                per_mode_detailed="PerGame", timeout=30).get_data_frames()[0]
     opp["OPP_PRA"] = opp["OPP_PTS"] + opp["OPP_REB"] + opp["OPP_AST"]
     return opp[["TEAM_ID", "TEAM_NAME", "OPP_PTS", "OPP_REB", "OPP_AST", "OPP_FG3M", "OPP_PRA"]].merge(
         adv[["TEAM_ID", "DEF_RATING", "PACE"]], on="TEAM_ID")
@@ -362,7 +392,7 @@ def run_nba(name):
         st.error("Player not found.")
         return
     p = found[0]
-    gl = playergamelog.PlayerGameLog(player_id=p["id"], season=NBA_SEASON).get_data_frames()[0]
+    gl = playergamelog.PlayerGameLog(player_id=p["id"], season=NBA_SEASON, timeout=30).get_data_frames()[0]
     if gl.empty:
         st.error("No games this season for that player.")
         return
@@ -373,7 +403,7 @@ def run_nba(name):
     my_abbr = gl["MATCHUP"].iloc[0].split()[0]
     my_team = teams.find_team_by_abbreviation(my_abbr)
 
-    tg = teamgamelog.TeamGameLog(team_id=my_team["id"], season=NBA_SEASON).get_data_frames()[0]
+    tg = teamgamelog.TeamGameLog(team_id=my_team["id"], season=NBA_SEASON, timeout=30).get_data_frames()[0]
     tg["TEAM_POSS"] = tg["FGA"] + 0.44 * tg["FTA"] + tg["TOV"]
     gl = gl.merge(tg[["Game_ID", "TEAM_POSS"]], on="Game_ID", how="left")
     gl["Poss Share %"] = ((gl["FGA"] + 0.44 * gl["FTA"] + gl["TOV"]) / gl["TEAM_POSS"] * 100).round(1)
@@ -391,7 +421,7 @@ def run_nba(name):
                "DEF_RATING", "OPP_PTS", "PACE"]].copy()
     show["GAME_DATE"] = show["GAME_DATE"].dt.strftime("%b %d")
     show = show.rename(columns={"DEF_RATING": "Opp DefRtg", "OPP_PTS": "Opp PPG Allowed", "PACE": "Opp Pace"})
-    st.dataframe(show, use_container_width=True, hide_index=True)
+    st.dataframe(show, hide_index=True)
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("MIN avg", f"{gl['MIN'].mean():.1f}")
     c2.metric("PTS avg", f"{gl['PTS'].mean():.1f}")
@@ -413,9 +443,9 @@ def run_nba(name):
 
     st.markdown("**Lines (auto-filled from the live book; edit to override):**")
     default = pd.DataFrame({"Stat": list(NBA_PROPS), "Line": lines_from_book(pdf, list(NBA_PROPS), "NBA", gl)})
-    edited = st.data_editor(default, hide_index=True, key="nba_lines")
+    edited = st.data_editor(default, hide_index=True, key=f"nba_lines_{p['id']}")
     legs = attach_odds(score_legs(gl, list(NBA_PROPS), ranks, len(d), dict(zip(edited["Stat"], edited["Line"]))), pdf, "NBA")
-    st.dataframe(legs.drop(columns="_price"), use_container_width=True, hide_index=True)
+    st.dataframe(legs.drop(columns="_price"), hide_index=True)
     best_leg_and_parlay(legs, own)
     if st.button("AI breakdown"):
         ai_summary(f"Player: {p['full_name']}\nInjury: {own}\nLast 10:\n{show.to_string(index=False)}\n\n"
@@ -435,7 +465,7 @@ def nfl_stats():
 def run_nfl(name):
     import nflreadpy as nfl
     df = nfl_stats()
-    m = df[df["player_display_name"].str.contains(name, case=False, na=False)]
+    m = df[df["player_display_name"].str.contains(name, case=False, na=False, regex=False)]
     if m.empty:
         st.error("Player not found (try the full name).")
         return
@@ -461,7 +491,7 @@ def run_nfl(name):
 
     st.subheader(f"{pname} ({pos}, {team}): last {len(me)} games")
     cols = ["week", "opponent_team"] + props + ["Target Share %", "Carry Share %"] + [f"Opp allowed {s}" for s in props]
-    st.dataframe(me[cols].rename(columns={"opponent_team": "opp"}), use_container_width=True, hide_index=True)
+    st.dataframe(me[cols].rename(columns={"opponent_team": "opp"}), hide_index=True)
 
     sch = nfl.load_schedules(seasons=[NFL_SEASON]).to_pandas()
     up = sch[(sch["result"].isna()) & ((sch["home_team"] == team) | (sch["away_team"] == team))].sort_values("gameday")
@@ -480,9 +510,9 @@ def run_nfl(name):
 
     st.markdown("**Lines (auto-filled from the live book; edit to override):**")
     default = pd.DataFrame({"Stat": props, "Line": lines_from_book(pdf, props, "NFL", me)})
-    edited = st.data_editor(default, hide_index=True, key="nfl_lines")
+    edited = st.data_editor(default, hide_index=True, key=f"nfl_lines_{pname}")
     legs = attach_odds(score_legs(me, props, ranks, len(allowed[props[0]]), dict(zip(edited["Stat"], edited["Line"]))), pdf, "NFL")
-    st.dataframe(legs.drop(columns="_price"), use_container_width=True, hide_index=True)
+    st.dataframe(legs.drop(columns="_price"), hide_index=True)
     best_leg_and_parlay(legs, own)
     if st.button("AI breakdown"):
         ai_summary(f"Player: {pname} ({pos}, {team})\nInjury: {own}\nLast 10:\n{me[cols].to_string(index=False)}\n\n"
@@ -498,5 +528,8 @@ if name:
         run_nba(name) if sport == "NBA" else run_nfl(name)
     except Exception as e:
         st.error(f"Data fetch failed: {e}")
+        if sport == "NBA":
+            st.caption("NBA.com sometimes blocks cloud servers. If this keeps timing out, tell Claude and "
+                       "we'll switch the NBA stats source.")
 st.caption("For research only. Books already price in most public info, so no tool guarantees profit. "
            "Only bet what you can afford to lose. 1-800-GAMBLER if gambling stops being fun.")
